@@ -22,6 +22,8 @@
 | `NEXT_PUBLIC_GA_ID` | Optional (`G-95XZMVC7DH`) |
 | `UPSTASH_REDIS_REST_URL` | Yes (rate limiting) |
 | `UPSTASH_REDIS_REST_TOKEN` | Yes (rate limiting) |
+| `XIO_API_BASE`, `XIO_API_KEY` | Yes (/register → X.io API) |
+| `PAYOO_MODE` + `PAYOO_*` (see `.env.example`), `SITE_URL` | Yes (/register card payment) |
 
 ## CMS Auth
 - Login at `/cms/login`
@@ -42,6 +44,13 @@
 - Before pushing: `npx tsc --noEmit -p tsconfig.json` must exit 0.
 - Check the deploy: Vercel → Deployments (should be Ready), then open the live page. Local `npm run dev` needs `.env.local` (copy `.env.example`; real values live only in Vercel env vars).
 - This repo is a separate project from the itran-core monorepo. Editing `itran-core/apps/amsio-website` does NOT change amsio.org.
+
+## International registration (`/register`)
+- 7-step English form for overseas customers. **Registration data lives in X.io (Odoo), not Supabase**: browser → `/api/v1/register/*` (server proxy, `src/lib/xio.ts`) → X.io API. Contract: `docs/INTERNATIONAL_PARTNER_API.md` (source of truth for paths, fields, error codes).
+- Payment: Payoo-Hosted card payment. `src/lib/payoo.ts` is pure (checksums, order building; tested with `npm test`); `payoo-env.ts` reads env. Flow: `/api/v1/register/orders/[code]/pay` → Payoo → IPN `/api/payment/payoo/ipn` (verifies signature, tells X.io) → customer returns to `/register/result` (display only, **never marks paid**). Amounts always come from X.io, never from the browser.
+- `PAYOO_MODE=mock` serves a fake Payoo page (`/register/mock-payoo`) that sends a signed IPN through the real handler. It is disabled when `VERCEL_ENV=production`. Use it for local testing.
+- The Register button (navbar/hero) now points to `/register` (replaces the old "links to amsio.io" note). `/portal/register` redirects to `/register` (old Supabase form kept in code, unused).
+- Payoo field formats (data packing, validity_time timezone, IPN field names) are unverified until tested on the Payoo sandbox — see the list in the PR/report.
 
 ## Hosting Gotchas (learned the hard way)
 - Repo is **PUBLIC on purpose**: Vercel Hobby blocks deployments of private repos when the commit author is not the Vercel account owner ("commit author does not have contributing access"). Making it private again requires Vercel Pro. So: NEVER commit secrets, passwords, tokens or account lists to this repo (incl. this file).

@@ -21,6 +21,10 @@ const nextConfig: NextConfig = {
   experimental: {
     viewTransition: true,
   },
+  // The old Supabase-backed form only held test data; registration now lives at /register.
+  async redirects() {
+    return [{ source: '/portal/register', destination: '/register', permanent: false }];
+  },
   async headers() {
     return [
       {

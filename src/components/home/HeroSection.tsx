@@ -57,7 +57,7 @@ export default function HeroSection() {
               className="mt-8 flex flex-wrap gap-4"
             >
               <ButtonLink href="/olympiad" size="lg">{t.home.hero.cta1}</ButtonLink>
-              <ButtonLink href="/contact" variant="outline" size="lg">{t.nav.register}</ButtonLink>
+              <ButtonLink href="/register" variant="outline" size="lg">{t.nav.register}</ButtonLink>
             </motion.div>
 
             {/* Trust badges */}
