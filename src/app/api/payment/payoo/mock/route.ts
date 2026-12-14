@@ -26,15 +26,20 @@ export async function POST(req: NextRequest) {
   const ipn = buildIpnBody(
     cfg,
     {
-      ShopId: cfg.shopId,
+      // Same shape as Payoo's sample IPN (international card).
+      PaymentMethod: "2",
+      PurchaseDate: new Date().toISOString().replace(/\D/g, "").slice(0, 14),
       MerchantUsername: cfg.username,
+      ShopId: Number(cfg.shopId) || cfg.shopId,
       OrderNo: orderNo,
       OrderCash: Math.round(amount),
+      BankName: "VISA",
+      CardNumber: "445653******1096",
+      CardIssuanceType: 1,
       PaymentStatus: outcome === "success" ? 1 : 0,
+      PaymentSource: "VISA",
       PYTransId: `MOCK-${orderNo}`,
-      PaymentMethod: "CC",
-      CardIssuanceType: "VISA",
-      PurchaseDate: new Date().toISOString().replace(/\D/g, "").slice(0, 14),
+      PaymentMethodName: "cc",
     },
     ip,
   );

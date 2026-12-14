@@ -13,6 +13,7 @@ async function readBody(req: NextRequest): Promise<IpnBody | null> {
       return {
         ResponseData: f.get("ResponseData")?.toString(),
         SecureHash: f.get("SecureHash")?.toString(),
+        Signature: f.get("Signature")?.toString(),
         PayooIP: f.get("PayooIP")?.toString(),
       };
     }
@@ -27,16 +28,17 @@ async function readBody(req: NextRequest): Promise<IpnBody | null> {
 
 export async function POST(req: NextRequest) {
   const limited = await limit(req, "ipn", 120);
-  if (limited) return NextResponse.json({ ReturnCode: -1 }, { status: 429 });
+  if (limited) return NextResponse.json({ ReturnCode: -1, Description: "rate_limited" }, { status: 429 });
 
   const body = await readBody(req);
-  if (!body) return NextResponse.json({ ReturnCode: -1 });
+  if (!body) return NextResponse.json({ ReturnCode: -1, Description: "bad_request" });
 
   try {
     const out = await processIpn(body, clientIp(req));
-    return NextResponse.json({ ReturnCode: out.returnCode });
+    // Payoo's reply format: {"ReturnCode":0,"Description":""}. Any ReturnCode <> 0 makes Payoo retry.
+    return NextResponse.json({ ReturnCode: out.returnCode, Description: out.returnCode === 0 ? "" : out.reason });
   } catch (e) {
     console.error("[payoo-ipn] unexpected error:", (e as Error)?.name);
-    return NextResponse.json({ ReturnCode: -9 });
+    return NextResponse.json({ ReturnCode: -9, Description: "error" });
   }
 }

@@ -5,7 +5,9 @@
  * That keeps it unit-testable with `node --test` (see payoo.test.mjs). Callers pass
  * a PayooConfig built by `payoo-env.ts` (which is server-only and reads the env).
  *
- * Unverified assumptions (to confirm on the Payoo sandbox) are marked `ASSUMPTION`.
+ * Formats follow Payoo's official sample (PGW_INTEGRATION_SANDBOX Postman collection) and the
+ * PayooPGW General Integration Document. Anything still unverified on the Payoo sandbox is
+ * marked `ASSUMPTION`.
  */
 
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -41,19 +43,25 @@ export interface BuildOrderInput {
   now?: Date;
 }
 
+/** The `shop` object of Payoo's order (sent wrapped as `{"shops":{"shop":{...}}}`, see packData). */
 export interface PayooOrder {
   username: string;
   shop_id: string;
   shop_title: string;
   shop_domain: string;
+  /** URL-encoded. */
   shop_back_url: string;
   order_no: string;
-  order_cash_amount: number;
+  /** VND, integer, sent as a string exactly like Payoo's sample ("3000000"). */
+  order_cash_amount: string;
+  /** URL-encoded. */
   order_description: string;
+  /** URL-encoded. */
   notify_url: string;
   validity_time: string;
   customer: { name: string; email: string; phone: string };
-  jsonresponse: true;
+  /** Payoo's sample spells the key `JsonResponse` and the value "TRUE". */
+  JsonResponse: "TRUE";
   exchange?: { currency: "USD"; exchange_rate: number; amount: number };
 }
 
@@ -75,9 +83,9 @@ export function sha512Hex(input: string): string {
   return createHash("sha512").update(input, "utf8").digest("hex");
 }
 
-/** SHA512(ChecksumKey + data). ASSUMPTION: lowercase hex (compared case-insensitively on input). */
+/** SHA512(ChecksumKey + data), UPPERCASE hex like Payoo's sample. Inputs are compared case-insensitively. */
 export function checksum(data: string, checksumKey: string): string {
-  return sha512Hex(checksumKey + data);
+  return sha512Hex(checksumKey + data).toUpperCase();
 }
 
 /** Case-insensitive, constant-time hex comparison. */
@@ -124,7 +132,7 @@ export function buildOrder(cfg: PayooConfig, input: BuildOrderInput): PayooOrder
     shop_domain: site,
     shop_back_url: encodeURIComponent(`${site}/register/result`),
     order_no: input.orderNo,
-    order_cash_amount: input.amountVnd,
+    order_cash_amount: String(input.amountVnd),
     order_description: encodeURIComponent(input.description),
     notify_url: encodeURIComponent(`${site}/api/payment/payoo/ipn`),
     validity_time: formatValidityTime(new Date(now.getTime() + 30 * 60 * 1000)),
@@ -133,7 +141,7 @@ export function buildOrder(cfg: PayooConfig, input: BuildOrderInput): PayooOrder
       email: input.customer.email,
       phone: input.customer.phone ?? "",
     },
-    jsonresponse: true,
+    JsonResponse: "TRUE",
   };
   if (cfg.showUsd && input.usd && input.usd.amount > 0 && input.usd.exchangeRate > 0) {
     order.exchange = {
@@ -146,26 +154,36 @@ export function buildOrder(cfg: PayooConfig, input: BuildOrderInput): PayooOrder
 }
 
 /**
- * ASSUMPTION: `data` is the order serialised as a JSON string. Payoo's docs also show a
- * nested `shops.shop` object example. Isolated here so the sandbox result only changes
- * this one function.
+ * `data` is a JSON *string* of `{"shops":{"shop":{...order}}}` (Payoo's Postman sample,
+ * "4.2.2 Create Payment Link (Json)"). The checksum is computed over exactly this string.
  */
 export function packData(order: PayooOrder): string {
-  return JSON.stringify(order);
+  return JSON.stringify({ shops: { shop: order } });
 }
 
 /* ── error mapping ───────────────────────────────────────────────────────── */
 
+const UNAVAILABLE = "The payment service is not available right now. Please try again later.";
+const NOT_PROCESSED = "The payment request could not be processed. Please try again.";
+
+/** Payoo "Create a payment link" errorcode table (PayooPGW General Integration Document, 4.2.2). */
 const ERROR_MESSAGES: Record<string, string> = {
-  "400": "The payment request could not be processed. Please try again.",
-  "401": "The payment service is not available right now. Please try again later.",
-  "403": "The payment service is not available right now. Please try again later.",
-  "405": "The payment request could not be processed. Please try again.",
-  "407": "The payment request could not be processed. Please try again.",
-  "408": "The payment service timed out. Please try again.",
-  "410": "This payment link has expired. Please start the payment again.",
-  "412": "The payment request could not be processed. Please try again.",
-  "413": "The payment request could not be processed. Please try again.",
+  "300": UNAVAILABLE, // locked merchant account
+  "301": UNAVAILABLE, // temporarily locked merchant account
+  "400": "This payment reference was already used. Please start the payment again.", // duplicate order no
+  "401": UNAVAILABLE, // invalid checksum (configuration problem, not the customer's)
+  "402": NOT_PROCESSED,
+  "403": NOT_PROCESSED, // invalid validity date
+  "404": NOT_PROCESSED,
+  "405": UNAVAILABLE, // invalid shop data
+  "406": UNAVAILABLE, // invalid shop status
+  "407": "This order has already been paid.", // order no matches an already paid order
+  "408": "The amount is above the allowed limit for one payment. Please contact support.",
+  "410": "The amount is below the minimum allowed for a card payment. Please contact support.",
+  "411": "A payment for this order is already being prepared. Please try again in a moment.",
+  "412": NOT_PROCESSED, // invalid order no
+  "413": NOT_PROCESSED, // invalid amount
+  timeout: "The payment service timed out. Please try again.",
 };
 
 export function mapPayooError(code: string | number | undefined): string {
@@ -207,7 +225,7 @@ export async function createPaymentLink(
       signal: AbortSignal.timeout(20_000),
     });
   } catch (e) {
-    throw new PayooError("network", mapPayooError(408), `checkout request failed: ${(e as Error).name}`);
+    throw new PayooError("network", mapPayooError("timeout"), `checkout request failed: ${(e as Error).name}`);
   }
 
   let json: Record<string, unknown>;
@@ -255,17 +273,23 @@ export function safeProviderReference(ref: string): string {
 export interface IpnBody {
   ResponseData?: string;
   SecureHash?: string;
+  /** Payoo's sample IPN carries the same hash twice, as `Signature` and `SecureHash`. */
+  Signature?: string;
+  /** Not in Payoo's sample; only used by our mock. The real value is the connecting IP. */
   PayooIP?: string;
 }
 
 /**
- * SecureHash == SHA512(ChecksumKey + ResponseData + PayooIP).
- * ASSUMPTION: PayooIP comes from the body when present, else from the connecting IP.
+ * SecureHash == SHA512(ChecksumKey + ResponseData + Payoo's IP) (document 4.4.2). Payoo's IP is the
+ * address the request came from (`sourceIp`); a `PayooIP` field in the body is also accepted
+ * (our mock sends one). Either way the hash needs the ChecksumKey, and the caller still applies the
+ * source-IP allow-list.
  */
 export function verifyIpn(cfg: PayooConfig, body: IpnBody, sourceIp: string): boolean {
-  if (typeof body?.ResponseData !== "string" || typeof body?.SecureHash !== "string") return false;
-  const payooIp = typeof body.PayooIP === "string" && body.PayooIP ? body.PayooIP : sourceIp;
-  return hashEquals(checksum(body.ResponseData + payooIp, cfg.checksumKey), body.SecureHash);
+  const hash = typeof body?.SecureHash === "string" && body.SecureHash ? body.SecureHash : body?.Signature;
+  if (typeof body?.ResponseData !== "string" || typeof hash !== "string" || !hash) return false;
+  const ips = [sourceIp, typeof body.PayooIP === "string" ? body.PayooIP : ""].filter(Boolean);
+  return ips.some((ip) => hashEquals(checksum(body.ResponseData + ip, cfg.checksumKey), hash));
 }
 
 export interface IpnData {
@@ -276,12 +300,19 @@ export interface IpnData {
   paymentStatus: number;
   orderCash: number;
   payooTransId: string;
+  /** PaymentMethodName ("cc", "bank-account"...) or the numeric PaymentMethod code (2 = international card). */
   paymentMethod?: string;
+  /** Card brand as Payoo reports it in BankName / PaymentSource, e.g. "VISA". Never the card number. */
   cardType?: string;
   purchaseDate?: string;
 }
 
-/** ASSUMPTION: field names as in the integration brief (ResponseData JSON string). */
+/**
+ * Field names as in Payoo's sample IPN (Postman "4.4.2 IPN" and document 4.4.2):
+ * PaymentMethod "2", PaymentMethodName "cc", BankName "VISA", CardIssuanceType 0/1 (domestic /
+ * international, NOT a brand), PYTransId, OrderCash 3000000.00000000, ShopId (number).
+ * CardNumber (masked) is deliberately never read.
+ */
 export function parseIpnData(responseData: string): IpnData {
   let raw: Record<string, unknown>;
   try {
@@ -293,13 +324,14 @@ export function parseIpnData(responseData: string): IpnData {
   const orderCash = Number(raw.OrderCash);
   return {
     shopId: String(raw.ShopId ?? ""),
-    merchantUsername: String(raw.MerchantUsername ?? ""),
+    // The sample spells it MerchantUsername, the field table MerchantUserName.
+    merchantUsername: String(raw.MerchantUsername ?? raw.MerchantUserName ?? ""),
     orderNo: String(raw.OrderNo ?? ""),
     paymentStatus: Number(raw.PaymentStatus),
     orderCash: Number.isFinite(orderCash) ? Math.round(orderCash) : NaN,
     payooTransId: String(raw.PYTransId ?? raw.PayooTransId ?? ""),
-    paymentMethod: str(raw.PaymentMethod),
-    cardType: str(raw.CardIssuanceType ?? raw.CardType),
+    paymentMethod: str(raw.PaymentMethodName ?? raw.PaymentMethod),
+    cardType: str(raw.BankName ?? raw.PaymentSource),
     purchaseDate: str(raw.PurchaseDate),
   };
 }
@@ -337,16 +369,32 @@ export function verifyRedirect(cfg: PayooConfig, p: RedirectParams): boolean {
 
 /* ── Backend API: GetOrderInfo ───────────────────────────────────────────── */
 
+export interface GetOrderInfoOptions {
+  /** yyyyMMdd. Narrows the lookup; recommended by Payoo. */
+  orderDate?: string;
+  /** yyyyMMdd. */
+  purchaseDate?: string;
+}
+
 /**
- * Call at most once per order from the result page (Payoo blocks IPs that poll).
- * ASSUMPTION: RequestData = JSON {ShopID, OrderNo}.
+ * Payment inquiry (document 4.3.3, Postman "4.3.4 Payment inquiry"). Call at most once per order from
+ * the result page (Payoo blocks IPs that poll). Returns the parsed `ResponseData`
+ * (ResponseCode, OrderStatus: 0 paid / 1 pending / 2 shipping / 3 cancel / 4 finished, OrderCash...),
+ * or null on any failure. Never marks anything paid by itself.
+ * ASSUMPTION: the response SecureHash is SHA512(ChecksumKey + ResponseData), like the request.
  */
 export async function getOrderInfo(
   cfg: PayooConfig,
   orderNo: string,
+  opts: GetOrderInfoOptions = {},
   fetchImpl: FetchLike = fetch as unknown as FetchLike,
 ): Promise<Record<string, unknown> | null> {
-  const RequestData = JSON.stringify({ ShopID: cfg.shopId, OrderNo: orderNo });
+  const RequestData = JSON.stringify({
+    OrderId: orderNo,
+    ShopId: cfg.shopId,
+    ...(opts.purchaseDate ? { PurchaseDate: opts.purchaseDate } : {}),
+    ...(opts.orderDate ? { OrderDate: opts.orderDate } : {}),
+  });
   try {
     const res = await fetchImpl(`${cfg.bizApiUrl.replace(/\/+$/, "")}/GetOrderInfo`, {
       method: "POST",
@@ -360,7 +408,10 @@ export async function getOrderInfo(
       signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) return null;
-    return (await res.json()) as Record<string, unknown>;
+    const json = (await res.json()) as { ResponseData?: unknown; SecureHash?: unknown };
+    if (typeof json.ResponseData !== "string" || typeof json.SecureHash !== "string") return null;
+    if (!hashEquals(checksum(json.ResponseData, cfg.checksumKey), json.SecureHash)) return null;
+    return JSON.parse(json.ResponseData) as Record<string, unknown>;
   } catch {
     return null;
   }
