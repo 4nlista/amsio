@@ -1,5 +1,5 @@
 import "server-only";
-import { parseIpnData, safeProviderReference, verifyIpn, type IpnBody } from "@/lib/payoo";
+import { normalizeIp, parseIpnData, resolvePayooIp, safeProviderReference, verifyIpn, type IpnBody } from "@/lib/payoo";
 import { getIpnAllowedIps, getPayooConfig, isMockEnabled } from "@/lib/payoo-env";
 import { reportPaymentResult, XioError, type XioPaymentResultInput } from "@/lib/xio";
 
@@ -15,13 +15,26 @@ const REJECT = (reason: string): IpnOutcome => ({ returnCode: -1, reason });
 export async function processIpn(body: IpnBody, sourceIp: string): Promise<IpnOutcome> {
   const cfg = getPayooConfig();
 
-  const allowed = getIpnAllowedIps();
-  if (!isMockEnabled() && allowed.length > 0 && !allowed.includes(sourceIp)) {
-    console.warn("[payoo-ipn] rejected: source ip not allowed");
-    return REJECT("ip_not_allowed");
+  // Fail closed: the connecting IP must be one of PAYOO_IPN_IPS, and that configured IP (not anything
+  // taken from the body) is what the signature is computed with. Mock mode (never on Vercel production)
+  // signs with its own loopback IP instead.
+  let payooIp: string | null;
+  if (isMockEnabled()) {
+    payooIp = normalizeIp(sourceIp);
+  } else {
+    const allowed = getIpnAllowedIps();
+    if (allowed.length === 0) {
+      console.error("[payoo-ipn] rejected: PAYOO_IPN_IPS is not configured");
+      return REJECT("ipn_ips_not_configured");
+    }
+    payooIp = resolvePayooIp(allowed, sourceIp);
+    if (!payooIp) {
+      console.warn("[payoo-ipn] rejected: source ip not allowed");
+      return REJECT("ip_not_allowed");
+    }
   }
 
-  if (!verifyIpn(cfg, body, sourceIp)) {
+  if (!verifyIpn(cfg, body, payooIp)) {
     console.warn("[payoo-ipn] rejected: bad signature");
     return REJECT("bad_signature");
   }

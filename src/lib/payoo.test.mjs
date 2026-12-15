@@ -15,6 +15,8 @@ import {
   parseIpnData,
   safeProviderReference,
   verifyIpn,
+  parseIpList,
+  resolvePayooIp,
   verifyRedirect,
 } from "./payoo.ts";
 
@@ -107,22 +109,70 @@ test("buildOrder rejects bad order_no and non-integer amount", () => {
   assert.throws(() => buildOrder(cfg, { ...input, amountVnd: 0 }));
 });
 
-test("verifyIpn: valid, tampered data, wrong ip, wrong hash", () => {
+const SANDBOX_IP = "27.65.206.253";
+const PROD_IP = "118.69.206.8";
+
+test("verifyIpn: signs with the configured Payoo IP (sandbox 27.65.206.253), nothing else", () => {
   const data = { ShopId: "1234", OrderNo: input.orderNo, PaymentStatus: 1, OrderCash: 520000 };
-  const body = buildIpnBody(cfg, data, "1.2.3.4");
-  assert.ok(verifyIpn(cfg, body, "9.9.9.9")); // PayooIP from body
-  assert.ok(verifyIpn(cfg, { ResponseData: body.ResponseData, SecureHash: body.SecureHash }, "1.2.3.4")); // from source ip
-  assert.ok(verifyIpn(cfg, { ...body, SecureHash: body.SecureHash.toUpperCase() }, "1.2.3.4")); // case-insensitive
-  assert.ok(!verifyIpn(cfg, { ...body, ResponseData: body.ResponseData.replace("520000", "1") }, "1.2.3.4"));
-  assert.ok(!verifyIpn(cfg, { ResponseData: body.ResponseData, SecureHash: body.SecureHash }, "5.5.5.5"));
-  assert.ok(!verifyIpn({ ...cfg, checksumKey: "other" }, body, "1.2.3.4"));
-  assert.ok(!verifyIpn(cfg, { ResponseData: body.ResponseData }, "1.2.3.4"));
-  assert.ok(!verifyIpn(cfg, {}, "1.2.3.4"));
-  // Payoo's sample IPN has no PayooIP and repeats the hash as `Signature`.
-  const sample = { ResponseData: body.ResponseData, Signature: body.SecureHash, SecureHash: body.SecureHash };
-  assert.ok(verifyIpn(cfg, sample, "1.2.3.4"));
-  assert.ok(verifyIpn(cfg, { ResponseData: body.ResponseData, Signature: body.SecureHash }, "1.2.3.4"));
-  assert.ok(!verifyIpn(cfg, sample, "5.5.5.5"));
+  const body = buildIpnBody(cfg, data, SANDBOX_IP);
+  assert.equal(Object.keys(body).sort().join(), "ResponseData,SecureHash");
+  assert.ok(verifyIpn(cfg, body, SANDBOX_IP));
+  assert.ok(verifyIpn(cfg, { ...body, SecureHash: body.SecureHash.toUpperCase() }, SANDBOX_IP)); // case-insensitive
+  // Payoo's sample repeats the hash as `Signature`.
+  assert.ok(verifyIpn(cfg, { ResponseData: body.ResponseData, Signature: body.SecureHash }, SANDBOX_IP));
+  // Signed with the production IP does not verify against the sandbox IP, and vice versa.
+  assert.ok(!verifyIpn(cfg, body, PROD_IP));
+  const prodBody = buildIpnBody(cfg, data, PROD_IP);
+  assert.ok(verifyIpn(cfg, prodBody, PROD_IP));
+  assert.ok(!verifyIpn(cfg, prodBody, SANDBOX_IP));
+  // Tampering, wrong key, missing pieces.
+  assert.ok(!verifyIpn(cfg, { ...body, ResponseData: body.ResponseData.replace("520000", "1") }, SANDBOX_IP));
+  assert.ok(!verifyIpn({ ...cfg, checksumKey: "other" }, body, SANDBOX_IP));
+  assert.ok(!verifyIpn(cfg, { ResponseData: body.ResponseData }, SANDBOX_IP));
+  assert.ok(!verifyIpn(cfg, {}, SANDBOX_IP));
+  assert.ok(!verifyIpn(cfg, body, ""));
+});
+
+test("verifyIpn ignores a PayooIP field in the body (an attacker cannot choose the signing IP)", () => {
+  const data = { OrderNo: input.orderNo, PaymentStatus: 1 };
+  const forged = buildIpnBody(cfg, data, "6.6.6.6");
+  assert.ok(!verifyIpn(cfg, { ...forged, PayooIP: "6.6.6.6" }, SANDBOX_IP));
+  assert.ok(!verifyIpn(cfg, { ...forged, PayooIP: SANDBOX_IP }, SANDBOX_IP));
+});
+
+test("resolvePayooIp: only a connecting IP listed in PAYOO_IPN_IPS is accepted", () => {
+  const list = parseIpList(SANDBOX_IP);
+  assert.deepEqual(list, [SANDBOX_IP]);
+  assert.equal(resolvePayooIp(list, SANDBOX_IP), SANDBOX_IP);
+  assert.equal(resolvePayooIp(list, "::ffff:27.65.206.253"), SANDBOX_IP); // IPv6-mapped
+  assert.equal(resolvePayooIp(list, " 27.65.206.253 "), SANDBOX_IP);
+  assert.equal(resolvePayooIp(list, PROD_IP), null); // production IP not configured
+  assert.equal(resolvePayooIp(list, "27.65.206.25"), null); // no prefix matching
+  assert.equal(resolvePayooIp(list, "27.65.206.2533"), null);
+  assert.equal(resolvePayooIp(list, ""), null);
+  assert.equal(resolvePayooIp(list, "unknown"), null);
+  // Fail closed on an empty / unset list.
+  assert.deepEqual(parseIpList(undefined), []);
+  assert.deepEqual(parseIpList(" , "), []);
+  assert.equal(resolvePayooIp(parseIpList(""), SANDBOX_IP), null);
+  // Several IPs (sandbox + production): each resolves to itself.
+  const both = parseIpList(`${SANDBOX_IP}, ${PROD_IP}`);
+  assert.equal(resolvePayooIp(both, PROD_IP), PROD_IP);
+  assert.equal(resolvePayooIp(both, SANDBOX_IP), SANDBOX_IP);
+  assert.equal(resolvePayooIp(both, "1.2.3.4"), null);
+});
+
+test("IPN end to end: source-IP gate then signature with the resolved IP", () => {
+  const body = buildIpnBody(cfg, { OrderNo: input.orderNo, PaymentStatus: 1 }, SANDBOX_IP);
+  const accept = (allowedEnv, src) => {
+    const ip = resolvePayooIp(parseIpList(allowedEnv), src);
+    return ip !== null && verifyIpn(cfg, body, ip);
+  };
+  assert.ok(accept(SANDBOX_IP, SANDBOX_IP));
+  assert.ok(!accept(SANDBOX_IP, "1.2.3.4")); // valid signature, wrong source IP
+  assert.ok(!accept(PROD_IP, SANDBOX_IP)); // sandbox IP not configured
+  assert.ok(!accept("", SANDBOX_IP)); // nothing configured
+  assert.ok(!accept(`${SANDBOX_IP},${PROD_IP}`, PROD_IP)); // signed for sandbox IP, arrives from prod IP
 });
 
 // Shape copied from Payoo's sample IPN (Postman "4.4.2 IPN"), with a fake shop and masked card.
@@ -169,9 +219,9 @@ test("parseIpnData: falls back to numeric PaymentMethod and PaymentSource; accep
 });
 
 test("full IPN round trip: signed like Payoo, verified, parsed", () => {
-  const body = buildIpnBody(cfg, sampleIpn, "203.0.113.9");
+  const body = buildIpnBody(cfg, sampleIpn, SANDBOX_IP);
   assert.match(body.SecureHash, /^[0-9A-F]{128}$/);
-  assert.ok(verifyIpn(cfg, { ResponseData: body.ResponseData, SecureHash: body.SecureHash }, "203.0.113.9"));
+  assert.ok(verifyIpn(cfg, body, SANDBOX_IP));
   assert.equal(parseIpnData(body.ResponseData).orderCash, 520000);
 });
 

@@ -273,23 +273,43 @@ export function safeProviderReference(ref: string): string {
 export interface IpnBody {
   ResponseData?: string;
   SecureHash?: string;
-  /** Payoo's sample IPN carries the same hash twice, as `Signature` and `SecureHash`. */
+  /** Payoo's sample IPN repeats the hash twice, as `Signature` and `SecureHash`. */
   Signature?: string;
-  /** Not in Payoo's sample; only used by our mock. The real value is the connecting IP. */
-  PayooIP?: string;
+}
+
+/** Strip IPv6-mapped IPv4 ("::ffff:1.2.3.4") and whitespace so list comparison is exact. */
+export function normalizeIp(ip: string | null | undefined): string {
+  return String(ip ?? "").trim().replace(/^::ffff:/i, "");
 }
 
 /**
- * SecureHash == SHA512(ChecksumKey + ResponseData + Payoo's IP) (document 4.4.2). Payoo's IP is the
- * address the request came from (`sourceIp`); a `PayooIP` field in the body is also accepted
- * (our mock sends one). Either way the hash needs the ChecksumKey, and the caller still applies the
- * source-IP allow-list.
+ * Parse PAYOO_IPN_IPS (comma separated) into normalised, non-empty entries.
  */
-export function verifyIpn(cfg: PayooConfig, body: IpnBody, sourceIp: string): boolean {
+export function parseIpList(value: string | undefined): string[] {
+  return String(value ?? "")
+    .split(",")
+    .map(normalizeIp)
+    .filter(Boolean);
+}
+
+/**
+ * The Payoo IP to sign against: the configured entry (PAYOO_IPN_IPS) that equals the connecting IP.
+ * Returns null when the list is empty or the source IP is not in it (fail closed). Never reads the body.
+ */
+export function resolvePayooIp(allowed: string[], sourceIp: string): string | null {
+  const src = normalizeIp(sourceIp);
+  if (!src) return null;
+  return allowed.map(normalizeIp).find((ip) => ip === src) ?? null;
+}
+
+/**
+ * SecureHash == SHA512(ChecksumKey + ResponseData + Payoo's IP) (document 4.4.2).
+ * `payooIp` must come from configuration (see resolvePayooIp), never from the request body.
+ */
+export function verifyIpn(cfg: PayooConfig, body: IpnBody, payooIp: string): boolean {
   const hash = typeof body?.SecureHash === "string" && body.SecureHash ? body.SecureHash : body?.Signature;
-  if (typeof body?.ResponseData !== "string" || typeof hash !== "string" || !hash) return false;
-  const ips = [sourceIp, typeof body.PayooIP === "string" ? body.PayooIP : ""].filter(Boolean);
-  return ips.some((ip) => hashEquals(checksum(body.ResponseData + ip, cfg.checksumKey), hash));
+  if (typeof body?.ResponseData !== "string" || typeof hash !== "string" || !hash || !payooIp) return false;
+  return hashEquals(checksum(body.ResponseData + payooIp, cfg.checksumKey), hash);
 }
 
 export interface IpnData {
@@ -341,9 +361,9 @@ export function buildIpnBody(
   cfg: PayooConfig,
   data: Record<string, unknown>,
   payooIp: string,
-): { ResponseData: string; SecureHash: string; PayooIP: string } {
+): { ResponseData: string; SecureHash: string } {
   const ResponseData = JSON.stringify(data);
-  return { ResponseData, SecureHash: checksum(ResponseData + payooIp, cfg.checksumKey), PayooIP: payooIp };
+  return { ResponseData, SecureHash: checksum(ResponseData + payooIp, cfg.checksumKey) };
 }
 
 /* ── redirect ────────────────────────────────────────────────────────────── */

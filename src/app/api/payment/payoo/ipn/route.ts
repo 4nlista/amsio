@@ -14,7 +14,6 @@ async function readBody(req: NextRequest): Promise<IpnBody | null> {
         ResponseData: f.get("ResponseData")?.toString(),
         SecureHash: f.get("SecureHash")?.toString(),
         Signature: f.get("Signature")?.toString(),
-        PayooIP: f.get("PayooIP")?.toString(),
       };
     }
     const text = await req.text();

@@ -1,5 +1,5 @@
 import "server-only";
-import type { PayooConfig } from "./payoo";
+import { parseIpList, type PayooConfig } from "./payoo";
 
 export type PayooMode = "sandbox" | "production" | "mock";
 
@@ -38,10 +38,7 @@ export function getPayooConfig(): PayooConfig {
   return cfg;
 }
 
-/** Allow-list of Payoo IPN source IPs. Empty = no IP restriction. */
+/** Payoo IPN source IPs (PAYOO_IPN_IPS). Empty = every real IPN is rejected (fail closed). */
 export function getIpnAllowedIps(): string[] {
-  return (process.env.PAYOO_IPN_IPS ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
+  return parseIpList(process.env.PAYOO_IPN_IPS);
 }
