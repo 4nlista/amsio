@@ -19,29 +19,49 @@ export default function ResetPasswordPage() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    // Supabase sends the recovery token in the URL hash as:
-    // #access_token=...&refresh_token=...&type=recovery
-    // The supabase client picks up the hash and establishes a session automatically
-    // on onAuthStateChange with event "PASSWORD_RECOVERY"
-    const { data: authListener } = getAuthClient().auth.onAuthStateChange((event) => {
-      if (event === "PASSWORD_RECOVERY") {
-        setPageState("form");
-      } else if (event === "SIGNED_IN" && pageState === "loading") {
-        // Already signed in — shouldn't arrive here via reset link, treat as invalid
-        setPageState("invalid");
-      }
+    // Two recovery link styles reach this page:
+    //  - PKCE (createBrowserClient default): `?code=...`. The client exchanges the code on init
+    //    (detectSessionInUrl) and emits SIGNED_IN — NOT PASSWORD_RECOVERY.
+    //  - Implicit/legacy: `#access_token=...&type=recovery` → PASSWORD_RECOVERY.
+    // The form is shown only in a recovery context (code or recovery hash), so a user who merely
+    // has a session and opens this URL directly still gets "invalid".
+    const supabase = getAuthClient();
+    const url = new URL(window.location.href);
+    const code = url.searchParams.get("code");
+    const hash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+    const recoveryContext = !!code || hash.get("type") === "recovery" || hash.has("access_token");
+    let active = true;
+
+    const toForm = () => active && setPageState((prev) => (prev === "loading" ? "form" : prev));
+    const toInvalid = () => active && setPageState((prev) => (prev === "loading" ? "invalid" : prev));
+
+    const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "PASSWORD_RECOVERY") toForm();
+      else if (event === "SIGNED_IN" && session && recoveryContext) toForm();
     });
 
-    // Fallback: if no hash token, the event won't fire — show invalid after a short wait
-    const timeout = setTimeout(() => {
-      setPageState((prev) => (prev === "loading" ? "invalid" : prev));
-    }, 3000);
+    (async () => {
+      // getSession() waits for the client's own init, which already consumes ?code / #access_token.
+      const { data: first } = await supabase.auth.getSession();
+      if (first.session && recoveryContext) return toForm();
+      if (!code) return; // legacy hash flow: PASSWORD_RECOVERY event or the timeout below decides
+      // Fallback when the client did not exchange the code itself (e.g. detectSessionInUrl off).
+      const { error: exchangeErr } = await supabase.auth.exchangeCodeForSession(code);
+      if (!exchangeErr) return toForm();
+      // The code may have been consumed by the client's auto-exchange a moment ago: re-check.
+      const { data: again } = await supabase.auth.getSession();
+      if (again.session) toForm();
+      else toInvalid();
+    })().catch(toInvalid);
+
+    // Safety net: no recovery context / no event → invalid.
+    const timeout = setTimeout(toInvalid, code ? 10000 : 3000);
 
     return () => {
+      active = false;
       authListener.subscription.unsubscribe();
       clearTimeout(timeout);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
